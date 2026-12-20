@@ -3173,6 +3173,64 @@ fn probe_body(session: &Session<'_>, function: &Function, address: u64) -> Resul
     Ok(covered)
 }
 
+/// Load (and cache) the recovered instruction spans of one proposed owner so
+/// callers checking multiple interior sites against a `next_start` range
+/// analyze the function at most once. Returns `None` when no graph is saved
+/// and the image cannot be analyzed.
+fn probe_body_spans(
+    session: &Session<'_>,
+    function: &Function,
+    local: &mut BTreeMap<u64, Option<Arc<lookup::BodySpans>>>,
+) -> Result<Option<Arc<lookup::BodySpans>>> {
+    if let Some(cached) = local.get(&function.address) {
+        return Ok(cached.clone());
+    }
+    let image = || {
+        Ok(session
+            .kept_image()?
+            .as_ref()
+            .ok()
+            .map(|(_, image)| image.as_ref()))
+    };
+    let source = lookup::probe_graph_source(session.root, session.binary_id, function.address)?;
+    if let Some(cache) = session.cache {
+        let key = (session.binary_id.to_owned(), function.address);
+        if let Some(kept) = cache
+            .bodies
+            .lock()
+            .ok()
+            .and_then(|bodies| bodies.get(&key).cloned())
+            .filter(|kept| kept.source == source)
+        {
+            local.insert(function.address, Some(kept.clone()));
+            return Ok(Some(kept));
+        }
+        let spans =
+            lookup::function_body_spans(session.root, session.binary_id, function.address, source, image)?
+                .map(Arc::new);
+        if let Some(spans) = &spans
+            && spans.spans.len() <= MAX_CACHED_BODY_SPANS
+            && let Ok(mut bodies) = cache.bodies.lock()
+        {
+            if bodies.len() >= MAX_CACHED_BODIES && !bodies.contains_key(&key) {
+                bodies.clear();
+            }
+            bodies.insert(key, spans.clone());
+        }
+        local.insert(function.address, spans.clone());
+        return Ok(spans);
+    }
+    let spans =
+        lookup::function_body_spans(session.root, session.binary_id, function.address, source, image)?
+            .map(Arc::new);
+    local.insert(function.address, spans.clone());
+    Ok(spans)
+}
+
+/// Cap unique `next_start` body probes per `find_string` call so broad
+/// searches stay bounded even on large partial indexes.
+const MAX_STRING_BODY_PROBES: usize = 64;
+
 fn function_at_row(index: &FunctionIndex, function: &Function) -> Value {
     let mut row = function_json(index, function);
     if function.extent_kind() == ExtentKind::NextStart {
@@ -4852,6 +4910,7 @@ fn find_string_impl(
         .collect();
     let shown = rows.len();
     let next_offset = (offset + shown < combined).then_some(offset + shown);
+    let mut body_probes: BTreeMap<u64, Option<Arc<lookup::BodySpans>>> = BTreeMap::new();
     for (row, address, byte_length) in rows.iter_mut() {
         let (address, byte_length) = (*address, *byte_length);
         let Some(address) = address else {
@@ -4864,6 +4923,7 @@ fn find_string_impl(
         let end = address.saturating_add(byte_length.max(1));
         let (count, found) = refs.references_to(address, end, 0, max_references);
         let mut functions: Vec<(u64, Value, Vec<String>)> = Vec::new();
+        let mut verified_sites: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         let mut loose: Vec<Value> = Vec::new();
         for reference in &found {
             let holder = reference
@@ -4871,6 +4931,30 @@ fn find_string_impl(
                 .map(|ordinal| index.function(ordinal as usize));
             match holder {
                 Some(function) => {
+                    // For a site inside a `next_start` range, verify the
+                    // proposed owner's recovered instructions actually cover
+                    // the site (matching `function_at`), so references inside
+                    // an undiscovered gap are not attributed to an unrelated
+                    // preceding function.
+                    let uncovered = if function.extent_kind() == ExtentKind::NextStart
+                        && reference.source != function.address
+                        && (body_probes.contains_key(&function.address)
+                            || body_probes.len() < MAX_STRING_BODY_PROBES)
+                    {
+                        probe_body_spans(session, &function, &mut body_probes)?
+                            .is_some_and(|spans| !spans.covers(reference.source))
+                    } else {
+                        false
+                    };
+                    if uncovered {
+                        loose.push(json!({
+                            "source": hex(reference.source),
+                            "kind": reference.kind,
+                            "ownership": "unresolved",
+                            "candidate_function": hex(function.address),
+                        }));
+                        continue;
+                    }
                     let position = functions
                         .iter()
                         .position(|(address, _, _)| *address == function.address)
@@ -4885,6 +4969,10 @@ fn find_string_impl(
                     if functions[position].2.len() < MAX_SITES_LISTED {
                         functions[position].2.push(hex(reference.source));
                     }
+                    verified_sites
+                        .entry(function.address)
+                        .or_default()
+                        .push(reference.source);
                 }
                 None => loose.push(json!({
                     "source": hex(reference.source),
@@ -4952,28 +5040,20 @@ fn find_string_impl(
                 }
                 // Only a complete list of the holder's reference sites shows
                 // that specific cases select the string.
-                if count == found.len() {
-                    let sites: Vec<u64> = found
-                        .iter()
-                        .filter(|reference| {
-                            reference.function.is_some_and(|ordinal| {
-                                index.function(ordinal as usize).address == *address
-                            })
-                        })
-                        .map(|reference| reference.source)
-                        .collect();
-                    if !sites.is_empty() {
-                        attach_selector_trace(
-                            session,
-                            &index,
-                            refs.as_ref(),
-                            *address,
-                            &sites,
-                            &navigation,
-                            navigation_index_complete,
-                            function,
-                        );
-                    }
+                if count == found.len()
+                    && let Some(sites) = verified_sites.get(address)
+                    && !sites.is_empty()
+                {
+                    attach_selector_trace(
+                        session,
+                        &index,
+                        refs.as_ref(),
+                        *address,
+                        sites,
+                        &navigation,
+                        navigation_index_complete,
+                        function,
+                    );
                 }
             }
         }
@@ -11574,6 +11654,45 @@ mod tests {
             }
             assert!(rows > 0, "{name}: {answer}");
         }
+    }
+
+    #[test]
+    fn find_string_moves_uncovered_next_start_sites_to_other_references() {
+        let scratch = fixtures::Scratch::new("onecall-string-next-start");
+        let root = &scratch.0;
+        let mut bytes = navigation_fixtures::elf(fixtures::elf64());
+        // Clear `main`'s symbol size so its extent becomes `next_start`.
+        let sym_size = 0x300 + 2 * 24 + 16;
+        bytes[sym_size..sym_size + 8].copy_from_slice(&0_u64.to_le_bytes());
+        // Keep `main` to `lea rax, [rip+0x2000f9]; ret` (0x400100..0x400108)
+        // so `0x400108` is unreachable, and place an instruction at 0x400108
+        // (inside `main`'s `next_start` range [0x400100, 0x400110)) referencing
+        // the same string at 0x600200 (disp = 0x600200 - (0x400108 + 7) = 0x2000f1).
+        bytes[0x107] = 0xc3;
+        bytes[0x108..0x110].copy_from_slice(&[0x48, 0x8d, 0x05, 0xf1, 0x00, 0x20, 0x00, 0xc3]);
+
+        let binary_id = import_fixture(root, &bytes);
+        let open = opener(root, &binary_id);
+        let session = Session::new(root, &binary_id, &open);
+        let search = StringSearch {
+            text: "Hello, zword!".to_owned(),
+            ..StringSearch::default()
+        };
+        let answer = find_string(&session, &search, 0, 8, 8).unwrap();
+        let string = &answer["strings"][0];
+        let funcs = string["functions"].as_array().unwrap();
+        assert_eq!(funcs.len(), 1, "{answer}");
+        let main_row = &funcs[0];
+        assert_eq!(main_row["address"], "0x400100", "{answer}");
+        assert_eq!(main_row["extent"], "next_start", "{answer}");
+        // Only the covered site at 0x400100 remains under `main`'s sites.
+        assert_eq!(main_row["sites"], json!(["0x400100"]), "{answer}");
+        // The uncovered gap site at 0x400108 is reported as unresolved instead.
+        let other = string["other_references"].as_array().unwrap();
+        assert_eq!(other.len(), 1, "{answer}");
+        assert_eq!(other[0]["source"], "0x400108", "{answer}");
+        assert_eq!(other[0]["ownership"], "unresolved", "{answer}");
+        assert_eq!(other[0]["candidate_function"], "0x400100", "{answer}");
     }
 }
 
