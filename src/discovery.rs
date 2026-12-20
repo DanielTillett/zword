@@ -1565,6 +1565,9 @@ fn discover_core(
                     .insert("PE32 MSVC RTTI vtable discovery limit reached");
             }
             for (address, vtable, slot) in entries {
+                if !state.is_code_address(address) {
+                    continue;
+                }
                 state.candidate(
                     address,
                     CandidateConfidence::Inferred,
