@@ -14609,6 +14609,10 @@ user-definitions
         renamed.name = v193.name.clone();
         assert_eq!(v193, renamed);
         assert_ne!(
+            profile_id_for(DiscoveryLimits::default(), &v193)?,
+            profile_id_for(DiscoveryLimits::default(), &v188)?
+        );
+        assert_ne!(
             profile_id_for(DiscoveryLimits::default(), &v188)?,
             profile_id_for(DiscoveryLimits::default(), &v187)?
         );
@@ -14687,7 +14691,9 @@ user-definitions
         let binary = &fixture.binary_id;
         let v128 = fixture.prepare_shifted(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE)?;
         let v187 = fixture.prepare_shifted(PE_I386_RET_SWEEP_PROFILE)?;
-        let v188 = fixture.prepare();
+        let v188 = fixture.prepare_shifted(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE)?;
+        let v193 = fixture.prepare();
+        assert_ne!(v193.sweep_id, v188.sweep_id);
         let caller = |id: &str| -> Result<(SweepResultStatus, String)> {
             assert_eq!(run_sweep_slice(root, binary, id, 8)?.pending, 0);
             let row = read_sweep_page(root, binary, id, 0, 8)?
@@ -14713,9 +14719,15 @@ user-definitions
                 .join("\n");
             Ok((row.status, text))
         };
-        let current = caller(&v188.sweep_id)?;
+        // `prepare_shifted` selects the base (pre-bit-114) key for historical
+        // profiles, so `v188` prints `uint64_t` while the newest `v193` plan
+        // (bit 114 enabled) prints `uint32_t`, identical otherwise.
+        let current = caller(&v193.sweep_id)?;
         assert_eq!(current.0, SweepResultStatus::Complete, "{}", current.1);
         assert!(current.1.contains("caller cleanup"), "{}", current.1);
+        let (v188_status, v188_text) = caller(&v188.sweep_id)?;
+        let v188_text = v188_text.replace("uint64_t sub_401000(", "uint32_t sub_401000(");
+        assert_eq!(current, (v188_status, v188_text));
         let previous = caller(&v187.sweep_id)?;
         assert_eq!(previous.0, SweepResultStatus::Partial, "{}", previous.1);
         assert!(previous.1.contains("depth unproven"), "{}", previous.1);

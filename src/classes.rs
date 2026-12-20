@@ -1034,12 +1034,11 @@ pub(crate) fn pe32_msvc_vtable_targets(image: &Image, max: usize) -> (Vec<(u64, 
     if image.info.format != "pe" || image.info.architecture != "i386" || max == 0 {
         return (Vec::new(), false);
     }
-    let Some(base) = image.pe_discovery_exports(1).ok().map(|(base, _)| base) else {
-        return (Vec::new(), false);
-    };
     let mut model = ClassModel::empty(image);
     let data = Data::read(image);
-    msvc::read(image, &data, base, &mut model);
+    // PE32 MSVC RTTI stores absolute 32-bit virtual addresses; `base` is unused
+    // when `data.word == 4`, so we intentionally avoid reading the export table.
+    msvc::read(image, &data, 0, &mut model);
     let mut seen: BTreeMap<u64, (u64, u32)> = BTreeMap::new();
     for vtable in &model.vtables {
         for (slot, target) in vtable.slots.iter().enumerate() {
