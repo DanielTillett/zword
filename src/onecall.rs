@@ -3173,58 +3173,120 @@ fn probe_body(session: &Session<'_>, function: &Function, address: u64) -> Resul
     Ok(covered)
 }
 
+/// Result of probing one proposed owner's recovered instruction coverage.
+enum BodyProbe {
+    Spans(Arc<lookup::BodySpans>),
+    Unavailable,
+    Failed,
+}
+
 /// Load (and cache) the recovered instruction spans of one proposed owner so
 /// callers checking multiple interior sites against a `next_start` range
-/// analyze the function at most once. Returns `None` when no graph is saved
-/// and the image cannot be analyzed.
+/// analyze the function at most once. Missing coverage or recoverable probe
+/// failures are cached locally so unrelated string matches are still returned.
 fn probe_body_spans(
     session: &Session<'_>,
     function: &Function,
-    local: &mut BTreeMap<u64, Option<Arc<lookup::BodySpans>>>,
-) -> Result<Option<Arc<lookup::BodySpans>>> {
-    if let Some(cached) = local.get(&function.address) {
-        return Ok(cached.clone());
-    }
-    let image = || {
-        Ok(session
-            .kept_image()?
-            .as_ref()
-            .ok()
-            .map(|(_, image)| image.as_ref()))
-    };
-    let source = lookup::probe_graph_source(session.root, session.binary_id, function.address)?;
-    if let Some(cache) = session.cache {
-        let key = (session.binary_id.to_owned(), function.address);
-        if let Some(kept) = cache
-            .bodies
-            .lock()
-            .ok()
-            .and_then(|bodies| bodies.get(&key).cloned())
-            .filter(|kept| kept.source == source)
-        {
-            local.insert(function.address, Some(kept.clone()));
-            return Ok(Some(kept));
-        }
-        let spans =
-            lookup::function_body_spans(session.root, session.binary_id, function.address, source, image)?
-                .map(Arc::new);
-        if let Some(spans) = &spans
-            && spans.spans.len() <= MAX_CACHED_BODY_SPANS
-            && let Ok(mut bodies) = cache.bodies.lock()
-        {
-            if bodies.len() >= MAX_CACHED_BODIES && !bodies.contains_key(&key) {
-                bodies.clear();
+    local: &mut BTreeMap<u64, BodyProbe>,
+) -> &'static str {
+    if !local.contains_key(&function.address) {
+        let outcome = (|| -> Result<BodyProbe> {
+            let image = || {
+                Ok(session
+                    .kept_image()?
+                    .as_ref()
+                    .ok()
+                    .map(|(_, image)| image.as_ref()))
+            };
+            let source =
+                lookup::probe_graph_source(session.root, session.binary_id, function.address)?;
+            if let Some(cache) = session.cache {
+                let key = (session.binary_id.to_owned(), function.address);
+                if let Some(kept) = cache
+                    .bodies
+                    .lock()
+                    .ok()
+                    .and_then(|bodies| bodies.get(&key).cloned())
+                    .filter(|kept| kept.source == source)
+                {
+                    return Ok(BodyProbe::Spans(kept));
+                }
+                let Some(spans) = lookup::function_body_spans(
+                    session.root,
+                    session.binary_id,
+                    function.address,
+                    source,
+                    image,
+                )?
+                .map(Arc::new) else {
+                    return Ok(BodyProbe::Unavailable);
+                };
+                if spans.spans.len() <= MAX_CACHED_BODY_SPANS
+                    && let Ok(mut bodies) = cache.bodies.lock()
+                {
+                    if bodies.len() >= MAX_CACHED_BODIES && !bodies.contains_key(&key) {
+                        bodies.clear();
+                    }
+                    bodies.insert(key, spans.clone());
+                }
+                return Ok(BodyProbe::Spans(spans));
             }
-            bodies.insert(key, spans.clone());
-        }
-        local.insert(function.address, spans.clone());
-        return Ok(spans);
+            Ok(lookup::function_body_spans(
+                session.root,
+                session.binary_id,
+                function.address,
+                source,
+                image,
+            )?
+            .map(Arc::new)
+            .map_or(BodyProbe::Unavailable, BodyProbe::Spans))
+        })();
+        local.insert(
+            function.address,
+            match outcome {
+                Ok(probe) => probe,
+                Err(_) => BodyProbe::Failed,
+            },
+        );
     }
-    let spans =
-        lookup::function_body_spans(session.root, session.binary_id, function.address, source, image)?
-            .map(Arc::new);
-    local.insert(function.address, spans.clone());
-    Ok(spans)
+    match local.get(&function.address) {
+        Some(BodyProbe::Spans(_)) => "ok",
+        Some(BodyProbe::Unavailable) => "coverage_unavailable",
+        Some(BodyProbe::Failed) | None => "probe_failed",
+    }
+}
+
+/// Check whether `site` inside a `next_start` range is positively covered by
+/// `function`'s recovered instructions. Returns `None` when verified covered,
+/// or `Some(reason)` when ownership must be treated as unresolved.
+fn next_start_unresolved_reason(
+    session: &Session<'_>,
+    function: &Function,
+    site: u64,
+    local: &mut BTreeMap<u64, BodyProbe>,
+    stop: &dyn Fn() -> bool,
+) -> Option<&'static str> {
+    if function.extent_kind() != ExtentKind::NextStart || site == function.address {
+        return None;
+    }
+    if !local.contains_key(&function.address) {
+        if local.len() >= MAX_STRING_BODY_PROBES {
+            return Some("probe_limit");
+        }
+        if stop() {
+            return Some("deadline");
+        }
+        let status = probe_body_spans(session, function, local);
+        if status != "ok" {
+            return Some(status);
+        }
+    }
+    match local.get(&function.address) {
+        Some(BodyProbe::Spans(spans)) if spans.covers(site) => None,
+        Some(BodyProbe::Spans(_)) => Some("not_covered"),
+        Some(BodyProbe::Unavailable) => Some("coverage_unavailable"),
+        Some(BodyProbe::Failed) | None => Some("probe_failed"),
+    }
 }
 
 /// Cap unique `next_start` body probes per `find_string` call so broad
@@ -4910,7 +4972,7 @@ fn find_string_impl(
         .collect();
     let shown = rows.len();
     let next_offset = (offset + shown < combined).then_some(offset + shown);
-    let mut body_probes: BTreeMap<u64, Option<Arc<lookup::BodySpans>>> = BTreeMap::new();
+    let mut body_probes: BTreeMap<u64, BodyProbe> = BTreeMap::new();
     for (row, address, byte_length) in rows.iter_mut() {
         let (address, byte_length) = (*address, *byte_length);
         let Some(address) = address else {
@@ -4931,26 +4993,21 @@ fn find_string_impl(
                 .map(|ordinal| index.function(ordinal as usize));
             match holder {
                 Some(function) => {
-                    // For a site inside a `next_start` range, verify the
-                    // proposed owner's recovered instructions actually cover
-                    // the site (matching `function_at`), so references inside
-                    // an undiscovered gap are not attributed to an unrelated
-                    // preceding function.
-                    let uncovered = if function.extent_kind() == ExtentKind::NextStart
-                        && reference.source != function.address
-                        && (body_probes.contains_key(&function.address)
-                            || body_probes.len() < MAX_STRING_BODY_PROBES)
-                    {
-                        probe_body_spans(session, &function, &mut body_probes)?
-                            .is_some_and(|spans| !spans.covers(reference.source))
-                    } else {
-                        false
-                    };
-                    if uncovered {
+                    // For a site inside a `next_start` range, require positive
+                    // instruction coverage from the proposed owner (matching
+                    // `function_at`) before attributing the site to it.
+                    if let Some(reason) = next_start_unresolved_reason(
+                        session,
+                        &function,
+                        reference.source,
+                        &mut body_probes,
+                        &stop,
+                    ) {
                         loose.push(json!({
                             "source": hex(reference.source),
                             "kind": reference.kind,
                             "ownership": "unresolved",
+                            "reason": reason,
                             "candidate_function": hex(function.address),
                         }));
                         continue;
@@ -11692,7 +11749,65 @@ mod tests {
         assert_eq!(other.len(), 1, "{answer}");
         assert_eq!(other[0]["source"], "0x400108", "{answer}");
         assert_eq!(other[0]["ownership"], "unresolved", "{answer}");
+        assert_eq!(other[0]["reason"], "not_covered", "{answer}");
         assert_eq!(other[0]["candidate_function"], "0x400100", "{answer}");
+    }
+
+    #[test]
+    fn next_start_unresolved_reason_handles_limit_deadline_unavailable_and_covered_interior() {
+        let scratch = fixtures::Scratch::new("onecall-string-next-start-edge");
+        let root = &scratch.0;
+        let mut bytes = navigation_fixtures::elf(fixtures::elf64());
+        // Clear `main`'s symbol size so its extent becomes `next_start`.
+        let sym_size = 0x300 + 2 * 24 + 16;
+        bytes[sym_size..sym_size + 8].copy_from_slice(&0_u64.to_le_bytes());
+        // Keep `main` as `nop; lea rax, [rip+0x2000f8]; ret` so the string
+        // load is a genuinely covered interior instruction at 0x400101.
+        bytes[0x100] = 0x90;
+        bytes[0x101..0x108].copy_from_slice(&[0x48, 0x8d, 0x05, 0xf8, 0x00, 0x20, 0x00]);
+        bytes[0x108] = 0xc3;
+
+        let binary_id = import_fixture(root, &bytes);
+        let open = opener(root, &binary_id);
+        let session = Session::new(root, &binary_id, &open);
+        let index = session.functions(0, 1).unwrap().unwrap();
+        let Containing::Inside(main) = index.containing(0x400100) else {
+            panic!("main in index");
+        };
+        assert_eq!(main.extent_kind(), ExtentKind::NextStart);
+
+        // Expired deadline refuses a cold probe instead of trusting ownership.
+        let mut probes = BTreeMap::new();
+        assert_eq!(
+            next_start_unresolved_reason(&session, &main, 0x400101, &mut probes, &|| true),
+            Some("deadline")
+        );
+        // Probe cap refuses new unprobed owners instead of trusting ownership.
+        for fake in 0..MAX_STRING_BODY_PROBES as u64 {
+            probes.insert(0x9000_0000 + fake, BodyProbe::Unavailable);
+        }
+        assert_eq!(
+            next_start_unresolved_reason(&session, &main, 0x400101, &mut probes, &|| false),
+            Some("probe_limit")
+        );
+        // Unavailable coverage is treated as unresolved, not verified.
+        probes.clear();
+        probes.insert(main.address, BodyProbe::Unavailable);
+        assert_eq!(
+            next_start_unresolved_reason(&session, &main, 0x400101, &mut probes, &|| false),
+            Some("coverage_unavailable")
+        );
+        // A covered interior instruction stays verified when probed cleanly.
+        probes.clear();
+        assert_eq!(
+            next_start_unresolved_reason(&session, &main, 0x400101, &mut probes, &|| false),
+            None
+        );
+        // An uncovered interior instruction is reported as `not_covered`.
+        assert_eq!(
+            next_start_unresolved_reason(&session, &main, 0x40010c, &mut probes, &|| false),
+            Some("not_covered")
+        );
     }
 }
 
