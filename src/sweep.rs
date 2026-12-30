@@ -20058,7 +20058,7 @@ user-definitions
         let v188 = profile(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE);
         assert!(PE_I386_MSVC_RTTI_SWEEP_PROFILE.ends_with("+image-sweep-v217"));
         assert!(is_sealed_profile(PE_I386_MSVC_RTTI_SWEEP_PROFILE));
-        let v193 = profile(PE_I386_MSVC_RTTI_SWEEP_PROFILE);
+        let v217 = profile(PE_I386_MSVC_RTTI_SWEEP_PROFILE);
         assert!(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE.ends_with("+image-sweep-v128"));
         assert!(is_sealed_profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE));
         let v128 = profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE);
@@ -20067,10 +20067,10 @@ user-definitions
         assert_eq!(v187, renamed);
         renamed.name = v188.name.clone();
         assert_eq!(v188, renamed);
-        renamed.name = v193.name.clone();
-        assert_eq!(v193, renamed);
+        renamed.name = v217.name.clone();
+        assert_eq!(v217, renamed);
         assert_ne!(
-            profile_id_for(DiscoveryLimits::default(), &v193)?,
+            profile_id_for(DiscoveryLimits::default(), &v217)?,
             profile_id_for(DiscoveryLimits::default(), &v188)?
         );
         assert_ne!(
@@ -20153,8 +20153,8 @@ user-definitions
         let v128 = fixture.prepare_shifted(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE)?;
         let v187 = fixture.prepare_shifted(PE_I386_RET_SWEEP_PROFILE)?;
         let v188 = fixture.prepare_shifted(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE)?;
-        let v193 = fixture.prepare();
-        assert_ne!(v193.sweep_id, v188.sweep_id);
+        let v217 = fixture.prepare();
+        assert_ne!(v217.sweep_id, v188.sweep_id);
         let caller = |id: &str| -> Result<(SweepResultStatus, String)> {
             assert_eq!(run_sweep_slice(root, binary, id, 8)?.pending, 0);
             let row = read_sweep_page(root, binary, id, 0, 8)?
@@ -20181,9 +20181,9 @@ user-definitions
             Ok((row.status, text))
         };
         // `prepare_shifted` selects the base (pre-bit-114) key for historical
-        // profiles, so `v188` prints `uint64_t` while the newest `v193` plan
+        // profiles, so `v188` prints `uint64_t` while the newest `v217` plan
         // (bit 114 enabled) prints `uint32_t`, identical otherwise.
-        let current = caller(&v193.sweep_id)?;
+        let current = caller(&v217.sweep_id)?;
         assert_eq!(current.0, SweepResultStatus::Complete, "{}", current.1);
         assert!(current.1.contains("caller cleanup"), "{}", current.1);
         let (v188_status, v188_text) = caller(&v188.sweep_id)?;
