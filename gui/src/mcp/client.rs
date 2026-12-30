@@ -445,9 +445,10 @@ fn watch_exit(
             let watch = watch.clone();
             move || {
                 loop {
-                    // SAFETY: waitid fills `info`, a plain C struct; with
-                    // WNOWAIT the child is left for its owner to reap.
+                    // SAFETY: `siginfo_t` is plain C data valid when zeroed.
                     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                    // SAFETY: `info` is a valid out-pointer; with WNOWAIT the
+                    // child is left for its owner to reap.
                     let status = unsafe {
                         libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT)
                     };

@@ -96,14 +96,16 @@ opt-level = 3
 #   paths::ensure_private_dir (Unix), mcp::client::wait_at_exit (Unix),
 #   mcp::client::watch_exit (Unix), views::status_bar::local_seconds_of_day
 #   (Unix), and four Unix tests (mcp::client: three, tab::health: one).
-# `undocumented_unsafe_blocks` is omitted until mcp/session/{unix,windows}.rs
-# carry `// SAFETY:` comments on every unsafe block.
+# `undocumented_unsafe_blocks` requires a `// SAFETY:` comment at every unsafe
+# block and `unsafe impl`. It cannot tell whether the comment is true; a review
+# must.
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 non_ascii_idents = "deny"
 
 [lints.clippy]
+undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
 transmute_undefined_repr = "deny"
 cast_ptr_alignment = "deny"
