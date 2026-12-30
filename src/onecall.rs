@@ -3797,8 +3797,12 @@ fn probe_body_spans(
                     .ok()
                     .map(|(_, image)| image.as_ref()))
             };
-            let source =
-                lookup::probe_graph_source(session.root, session.binary_id, function.address)?;
+            let source = lookup::probe_graph_source(
+                session.root,
+                session.binary_id,
+                function.address,
+                function.arm_mode(),
+            )?;
             if let Some(cache) = session.cache {
                 let key = (session.binary_id.to_owned(), function.address);
                 if let Some(kept) = cache
